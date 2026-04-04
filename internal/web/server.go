@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"html/template"
 	"io/fs"
 	"log/slog"
@@ -60,6 +61,7 @@ type JobStore interface {
 	GetJob(ctx context.Context, userID int64, id int64) (*models.Job, error)
 	ListJobs(ctx context.Context, userID int64, f store.ListJobsFilter) ([]models.Job, error)
 	UpdateJobStatus(ctx context.Context, userID int64, id int64, status models.JobStatus) error
+	UpdateApplicationStatus(ctx context.Context, userID int64, jobID int64, status models.ApplicationStatus) error
 }
 
 // UserStore is the subset of store.Store used by the auth system.
@@ -84,6 +86,15 @@ type FilterStore interface {
 	DeleteUserFilter(ctx context.Context, userID int64, filterID int64) error
 	UpdateUserResume(ctx context.Context, userID int64, markdown string) error
 	UpdateUserNtfyTopic(ctx context.Context, userID int64, topic string) error
+	ListUserBannedTerms(ctx context.Context, userID int64) ([]models.UserBannedTerm, error)
+	CreateUserBannedTerm(ctx context.Context, userID int64, term string) (*models.UserBannedTerm, error)
+	DeleteUserBannedTerm(ctx context.Context, userID int64, termID int64) error
+}
+
+// StatsStore is the subset of store.Store used by the stats handlers.
+type StatsStore interface {
+	GetUserJobStats(ctx context.Context, userID int64) (store.UserJobStats, error)
+	GetJobsPerWeek(ctx context.Context, userID int64, weeks int) ([]store.WeeklyJobCount, error)
 }
 
 // EmailSender is the interface consumed by auth handlers to send email.
@@ -92,10 +103,14 @@ type EmailSender interface {
 	SendMail(ctx context.Context, to, subject, body string) error
 }
 
-// allStatuses lists job statuses shown as tabs in the dashboard.
-var allStatuses = []models.JobStatus{
-	models.StatusDiscovered, models.StatusNotified, models.StatusApproved,
-	models.StatusGenerating, models.StatusComplete, models.StatusFailed, models.StatusRejected,
+// dashboardStatuses lists job statuses shown as tabs in the dashboard (triage view).
+var dashboardStatuses = []models.JobStatus{
+	models.StatusDiscovered, models.StatusNotified,
+}
+
+// approvedPageStatuses lists job statuses shown on the Approved Jobs page.
+var approvedPageStatuses = []models.JobStatus{
+	models.StatusApproved, models.StatusGenerating, models.StatusComplete, models.StatusFailed,
 }
 
 // Server holds the HTTP dependencies.
@@ -104,22 +119,26 @@ type Server struct {
 	userStore      UserStore
 	filterStore    FilterStore
 	adminStore     admin.AdminStore
+	statsStore     StatsStore
 	sessionStore   sessions.Store
 	oauthProviders map[string]*oauth2.Config
 	baseURL        string
 	mailer         EmailSender
 	rateLimiters   sync.Map // map[string]*rate.Limiter — keyed by IP
 
-	templates         *template.Template
-	detailTmpl        *template.Template
-	settingsTmpl      *template.Template
-	profileTmpl       *template.Template
-	onboardingTmpl    *template.Template
-	loginTmpl         *template.Template
-	registerTmpl      *template.Template
-	verifyEmailTmpl   *template.Template
+	templates          *template.Template
+	detailTmpl         *template.Template
+	settingsTmpl       *template.Template
+	profileTmpl        *template.Template
+	onboardingTmpl     *template.Template
+	loginTmpl          *template.Template
+	registerTmpl       *template.Template
+	verifyEmailTmpl    *template.Template
 	forgotPasswordTmpl *template.Template
-	resetPasswordTmpl *template.Template
+	resetPasswordTmpl  *template.Template
+	approvedJobsTmpl   *template.Template
+	rejectedJobsTmpl   *template.Template
+	statsTmpl          *template.Template
 
 	startTime      time.Time
 	lastScrapeFn   func() time.Time // optional; returns last scrape time
@@ -150,8 +169,33 @@ func commaDollars(n int) string {
 	return "$" + string(out)
 }
 
+// applicationStatusDate returns a human-readable string describing when the
+// job reached its current application status.
+func applicationStatusDate(job models.Job) string {
+	switch models.ApplicationStatus(job.ApplicationStatus) {
+	case models.AppStatusWon:
+		if job.WonAt != nil {
+			return "Won " + job.WonAt.Format("Jan 2, 2006")
+		}
+	case models.AppStatusLost:
+		if job.LostAt != nil {
+			return "Lost " + job.LostAt.Format("Jan 2, 2006")
+		}
+	case models.AppStatusInterviewing:
+		if job.InterviewingAt != nil {
+			return "Interviewing since " + job.InterviewingAt.Format("Jan 2, 2006")
+		}
+	case models.AppStatusApplied:
+		if job.AppliedAt != nil {
+			return "Applied " + job.AppliedAt.Format("Jan 2, 2006")
+		}
+	}
+	return "—"
+}
+
 var tmplFuncs = template.FuncMap{
-	"commaDollars": commaDollars,
+	"commaDollars":          commaDollars,
+	"applicationStatusDate": applicationStatusDate,
 }
 
 // NewServerWithConfig constructs a Server with config, auth, and filter store.
@@ -183,6 +227,20 @@ func NewServerWithConfig(st JobStore, us UserStore, fs FilterStore, cfg *config.
 	verifyEmailTmpl := template.Must(template.ParseFS(templateFS, "templates/verify_email.html"))
 	forgotPasswordTmpl := template.Must(template.ParseFS(templateFS, "templates/forgot_password.html"))
 	resetPasswordTmpl := template.Must(template.ParseFS(templateFS, "templates/reset_password.html"))
+	approvedJobsTmpl := template.Must(template.New("layout.html").Funcs(tmplFuncs).ParseFS(templateFS,
+		"templates/layout.html",
+		"templates/approved_jobs.html",
+		"templates/partials/approved_job_rows.html",
+	))
+	rejectedJobsTmpl := template.Must(template.New("layout.html").Funcs(tmplFuncs).ParseFS(templateFS,
+		"templates/layout.html",
+		"templates/rejected_jobs.html",
+		"templates/partials/job_rows.html",
+	))
+	statsTmpl := template.Must(template.New("layout.html").Funcs(tmplFuncs).ParseFS(templateFS,
+		"templates/layout.html",
+		"templates/stats.html",
+	))
 
 	srv := &Server{
 		store:              st,
@@ -198,6 +256,9 @@ func NewServerWithConfig(st JobStore, us UserStore, fs FilterStore, cfg *config.
 		verifyEmailTmpl:    verifyEmailTmpl,
 		forgotPasswordTmpl: forgotPasswordTmpl,
 		resetPasswordTmpl:  resetPasswordTmpl,
+		approvedJobsTmpl:   approvedJobsTmpl,
+		rejectedJobsTmpl:   rejectedJobsTmpl,
+		statsTmpl:          statsTmpl,
 		startTime:          time.Now(),
 		cfg:                cfg,
 	}
@@ -250,6 +311,13 @@ func (s *Server) WithMailer(m EmailSender) *Server {
 // when both this store and cfg.Admin.Password are non-empty.
 func (s *Server) WithAdminStore(as admin.AdminStore) *Server {
 	s.adminStore = as
+	return s
+}
+
+// WithStatsStore sets the stats store used to power the /stats page.
+// Call this after NewServerWithConfig.
+func (s *Server) WithStatsStore(ss StatsStore) *Server {
+	s.statsStore = ss
 	return s
 }
 
@@ -320,6 +388,9 @@ func (s *Server) Handler() http.Handler {
 
 		r.Get("/", s.handleDashboard)
 		r.Get("/partials/job-table", s.handleJobTablePartial)
+		r.Get("/jobs/approved", s.handleApprovedJobs)
+		r.Get("/jobs/rejected", s.handleRejectedJobs)
+		r.Get("/partials/approved-job-table", s.handleApprovedJobTablePartial)
 	})
 
 	// Protected routes — require authenticated session.
@@ -341,6 +412,8 @@ func (s *Server) Handler() http.Handler {
 		r.Post("/settings/ntfy", s.handleSaveNtfyTopic)
 		r.Post("/settings/filters", s.handleAddFilter)
 		r.Post("/settings/filters/remove", s.handleRemoveFilter)
+		r.Post("/settings/banned-terms", s.handleAddBannedTerm)
+		r.Post("/settings/banned-terms/remove", s.handleRemoveBannedTerm)
 
 		r.Get("/onboarding", s.handleOnboardingGet)
 		r.Post("/onboarding", s.handleOnboardingPost)
@@ -350,11 +423,14 @@ func (s *Server) Handler() http.Handler {
 
 		r.Post("/logout", s.handleLogout)
 
+		r.Get("/stats", s.handleStats)
+
 		r.Route("/api/jobs", func(r chi.Router) {
 			r.Get("/", s.handleListJobs)
 			r.Get("/{id}", s.handleGetJob)
 			r.Post("/{id}/approve", s.handleApproveJob)
 			r.Post("/{id}/reject", s.handleRejectJob)
+			r.Post("/{id}/application-status", s.handleSetApplicationStatus)
 		})
 	})
 
@@ -362,7 +438,7 @@ func (s *Server) Handler() http.Handler {
 	// Only registered when both the admin store and admin password are configured.
 	if s.cfg != nil && s.adminStore != nil && s.cfg.Admin.Password != "" {
 		adminH := admin.New(s.adminStore, s.cfg.Admin.Password)
-		r.Mount("/admin", csrf.Exempt(adminH.Routes()))
+		r.Mount("/admin", adminH.Routes())
 	}
 
 	return r
@@ -440,16 +516,25 @@ func parseSortParams(q url.Values) (string, string) {
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	sort, order := parseSortParams(q)
-	f := store.ListJobsFilter{
-		Status: models.JobStatus(q.Get("status")),
-		Search: q.Get("q"),
-		Sort:   sort,
-		Order:  order,
-	}
 	user := UserFromContext(r.Context())
 	var userID int64
 	if user != nil {
 		userID = user.ID
+	}
+	var bannedTermStrings []string
+	if s.filterStore != nil && user != nil {
+		bannedTerms, err := s.filterStore.ListUserBannedTerms(r.Context(), userID)
+		if err != nil {
+			slog.Warn("failed to load banned terms for dashboard", "error", err, "user_id", userID)
+		}
+		bannedTermStrings = bannedTermsToStrings(bannedTerms)
+	}
+	f := store.ListJobsFilter{
+		Status:      models.JobStatus(q.Get("status")),
+		Search:      q.Get("q"),
+		Sort:        sort,
+		Order:       order,
+		BannedTerms: bannedTermStrings,
 	}
 	jobs, err := s.store.ListJobs(r.Context(), userID, f)
 	if err != nil {
@@ -467,7 +552,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	data := dashboardData{
 		Jobs:         jobs,
-		Statuses:     allStatuses,
+		Statuses:     dashboardStatuses,
 		ActiveStatus: string(f.Status),
 		Search:       f.Search,
 		Sort:         sort,
@@ -511,6 +596,267 @@ func (s *Server) handleJobTablePartial(w http.ResponseWriter, r *http.Request) {
 	if err := s.templates.ExecuteTemplate(w, "job_rows", jobs); err != nil {
 		slog.Error("template render error", "error", err)
 	}
+}
+
+// approvedPageData is the template data for the /jobs/approved page.
+type approvedPageData struct {
+	Jobs         []models.Job
+	Statuses     []models.JobStatus
+	ActiveStatus string
+	Search       string
+	Sort         string
+	Order        string
+	Columns      []columnDef
+	CSRFToken    string
+	User         *models.User
+}
+
+// rejectedPageData is the template data for the /jobs/rejected page.
+type rejectedPageData struct {
+	Jobs      []models.Job
+	Search    string
+	Sort      string
+	Order     string
+	Columns   []columnDef
+	CSRFToken string
+	User      *models.User
+}
+
+func (s *Server) handleApprovedJobs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	sort, order := parseSortParams(q)
+	f := store.ListJobsFilter{
+		Status: models.JobStatus(q.Get("status")),
+		Search: q.Get("q"),
+		Sort:   sort,
+		Order:  order,
+	}
+	// When no status is specified, list all approved-pipeline statuses by
+	// running multiple queries and merging. For simplicity, we pass the
+	// filter as-is and let the store return jobs for the selected status.
+	// The template renders tab links for all approvedPageStatuses.
+	user := UserFromContext(r.Context())
+	var userID int64
+	if user != nil {
+		userID = user.ID
+	}
+	// If no specific status requested, default to showing all approved-pipeline jobs.
+	if f.Status == "" {
+		var allJobs []models.Job
+		for _, st := range approvedPageStatuses {
+			jf := f
+			jf.Status = st
+			jobs, err := s.store.ListJobs(r.Context(), userID, jf)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to list jobs")
+				return
+			}
+			allJobs = append(allJobs, jobs...)
+		}
+		if allJobs == nil {
+			allJobs = []models.Job{}
+		}
+		data := approvedPageData{
+			Jobs:         allJobs,
+			Statuses:     approvedPageStatuses,
+			ActiveStatus: "",
+			Search:       f.Search,
+			Sort:         sort,
+			Order:        order,
+			Columns:      buildColumns(sort, order),
+			CSRFToken:    csrf.Token(r),
+			User:         user,
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if err := s.approvedJobsTmpl.ExecuteTemplate(w, "layout.html", data); err != nil {
+			slog.Error("template render error", "error", err)
+		}
+		return
+	}
+	jobs, err := s.store.ListJobs(r.Context(), userID, f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list jobs")
+		return
+	}
+	if jobs == nil {
+		jobs = []models.Job{}
+	}
+	data := approvedPageData{
+		Jobs:         jobs,
+		Statuses:     approvedPageStatuses,
+		ActiveStatus: string(f.Status),
+		Search:       f.Search,
+		Sort:         sort,
+		Order:        order,
+		Columns:      buildColumns(sort, order),
+		CSRFToken:    csrf.Token(r),
+		User:         user,
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.approvedJobsTmpl.ExecuteTemplate(w, "layout.html", data); err != nil {
+		slog.Error("template render error", "error", err)
+	}
+}
+
+func (s *Server) handleRejectedJobs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	sort, order := parseSortParams(q)
+	f := store.ListJobsFilter{
+		Status: models.StatusRejected,
+		Search: q.Get("q"),
+		Sort:   sort,
+		Order:  order,
+	}
+	user := UserFromContext(r.Context())
+	var userID int64
+	if user != nil {
+		userID = user.ID
+	}
+	jobs, err := s.store.ListJobs(r.Context(), userID, f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list jobs")
+		return
+	}
+	if jobs == nil {
+		jobs = []models.Job{}
+	}
+	data := rejectedPageData{
+		Jobs:      jobs,
+		Search:    f.Search,
+		Sort:      sort,
+		Order:     order,
+		Columns:   buildColumns(sort, order),
+		CSRFToken: csrf.Token(r),
+		User:      user,
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.rejectedJobsTmpl.ExecuteTemplate(w, "layout.html", data); err != nil {
+		slog.Error("template render error", "error", err)
+	}
+}
+
+func (s *Server) handleApprovedJobTablePartial(w http.ResponseWriter, r *http.Request) {
+	user := UserFromContext(r.Context())
+	if user == nil {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		return
+	}
+	q := r.URL.Query()
+	sort, order := parseSortParams(q)
+	f := store.ListJobsFilter{
+		Status: models.JobStatus(q.Get("status")),
+		Search: q.Get("q"),
+		Sort:   sort,
+		Order:  order,
+	}
+	var jobs []models.Job
+	if f.Status == "" {
+		for _, st := range approvedPageStatuses {
+			jf := f
+			jf.Status = st
+			js, err := s.store.ListJobs(r.Context(), user.ID, jf)
+			if err != nil {
+				http.Error(w, "failed to list jobs", http.StatusInternalServerError)
+				return
+			}
+			jobs = append(jobs, js...)
+		}
+	} else {
+		var err error
+		jobs, err = s.store.ListJobs(r.Context(), user.ID, f)
+		if err != nil {
+			http.Error(w, "failed to list jobs", http.StatusInternalServerError)
+			return
+		}
+	}
+	if jobs == nil {
+		jobs = []models.Job{}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.approvedJobsTmpl.ExecuteTemplate(w, "approved_job_rows", jobs); err != nil {
+		slog.Error("template render error", "error", err)
+	}
+}
+
+// validApplicationStatuses is the set of statuses accepted by
+// handleSetApplicationStatus.
+var validApplicationStatuses = map[models.ApplicationStatus]bool{
+	models.AppStatusApplied:      true,
+	models.AppStatusInterviewing: true,
+	models.AppStatusLost:         true,
+	models.AppStatusWon:          true,
+}
+
+func (s *Server) handleSetApplicationStatus(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	user := UserFromContext(r.Context())
+	var userID int64
+	if user != nil {
+		userID = user.ID
+	}
+
+	if err := r.ParseForm(); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid form data")
+		return
+	}
+	rawStatus := r.FormValue("application_status")
+	appStatus := models.ApplicationStatus(rawStatus)
+	if !validApplicationStatuses[appStatus] {
+		writeError(w, http.StatusBadRequest, "invalid application_status: "+rawStatus)
+		return
+	}
+
+	// Verify the job exists, belongs to the user, and is in an approved-pipeline stage.
+	job, err := s.store.GetJob(r.Context(), userID, id)
+	if err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			writeError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to get job")
+		return
+	}
+	if !pipelineStatusAllowed(job.Status) {
+		writeError(w, http.StatusForbidden, "job is not in an approved-pipeline stage")
+		return
+	}
+
+	if err := s.store.UpdateApplicationStatus(r.Context(), userID, id, appStatus); err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			writeError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		if strings.Contains(err.Error(), "not in pipeline") || strings.Contains(err.Error(), "invalid") {
+			writeError(w, http.StatusForbidden, "cannot update application status: "+err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to update application status")
+		return
+	}
+
+	// Re-fetch the updated job to render the replacement row fragment.
+	job, err = s.store.GetJob(r.Context(), userID, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to reload job")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.approvedJobsTmpl.ExecuteTemplate(w, "approved_job_rows", []models.Job{*job}); err != nil {
+		slog.Error("template render error", "error", err)
+	}
+}
+
+// pipelineStatusAllowed returns true if the job status is in the
+// approved-pipeline stages (approved, generating, complete, failed).
+func pipelineStatusAllowed(s models.JobStatus) bool {
+	switch s {
+	case models.StatusApproved, models.StatusGenerating, models.StatusComplete, models.StatusFailed:
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -672,12 +1018,13 @@ func (s *Server) respondJobAction(w http.ResponseWriter, r *http.Request, job *m
 // ─── settings handlers ────────────────────────────────────────────────────────
 
 type settingsData struct {
-	Filters   []models.UserSearchFilter
-	Resume    string
-	NtfyTopic string
-	Saved     bool
-	CSRFToken string
-	User      *models.User
+	Filters     []models.UserSearchFilter
+	BannedTerms []models.UserBannedTerm
+	Resume      string
+	NtfyTopic   string
+	Saved       bool
+	CSRFToken   string
+	User        *models.User
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -701,6 +1048,16 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		filters = []models.UserSearchFilter{}
 	}
 
+	bannedTerms, err := s.filterStore.ListUserBannedTerms(r.Context(), userID)
+	if err != nil {
+		slog.Error("failed to list banned terms", "error", err)
+		http.Error(w, "failed to load settings", http.StatusInternalServerError)
+		return
+	}
+	if bannedTerms == nil {
+		bannedTerms = []models.UserBannedTerm{}
+	}
+
 	resume := ""
 	ntfyTopic := ""
 	if user != nil {
@@ -709,12 +1066,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := settingsData{
-		Filters:   filters,
-		Resume:    resume,
-		NtfyTopic: ntfyTopic,
-		Saved:     r.URL.Query().Get("saved") == "1",
-		CSRFToken: csrf.Token(r),
-		User:      user,
+		Filters:     filters,
+		BannedTerms: bannedTerms,
+		Resume:      resume,
+		NtfyTopic:   ntfyTopic,
+		Saved:       r.URL.Query().Get("saved") == "1",
+		CSRFToken:   csrf.Token(r),
+		User:        user,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.settingsTmpl.ExecuteTemplate(w, "layout.html", data); err != nil {
@@ -824,6 +1182,74 @@ func (s *Server) handleRemoveFilter(w http.ResponseWriter, r *http.Request) {
 	if err := s.filterStore.DeleteUserFilter(r.Context(), userID, filterID); err != nil {
 		slog.Error("failed to delete filter", "error", err, "user_id", userID, "filter_id", filterID)
 		http.Error(w, "failed to remove filter", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/settings?saved=1", http.StatusSeeOther)
+}
+
+// bannedTermsToStrings converts a slice of UserBannedTerm to a plain string slice
+// for use in store.ListJobsFilter.BannedTerms.
+func bannedTermsToStrings(terms []models.UserBannedTerm) []string {
+	out := make([]string, len(terms))
+	for i, t := range terms {
+		out[i] = t.Term
+	}
+	return out
+}
+
+func (s *Server) handleAddBannedTerm(w http.ResponseWriter, r *http.Request) {
+	if s.filterStore == nil {
+		http.Error(w, "settings not configured", http.StatusServiceUnavailable)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	term := strings.TrimSpace(r.FormValue("term"))
+	if term == "" {
+		http.Error(w, "term is required", http.StatusBadRequest)
+		return
+	}
+	user := UserFromContext(r.Context())
+	var userID int64
+	if user != nil {
+		userID = user.ID
+	}
+
+	_, err := s.filterStore.CreateUserBannedTerm(r.Context(), userID, term)
+	if err != nil {
+		if errors.Is(err, store.ErrDuplicateBannedTerm) {
+			// Duplicate: redirect silently so the UI remains usable.
+			http.Redirect(w, r, "/settings?saved=1", http.StatusSeeOther)
+			return
+		}
+		slog.Error("failed to create banned term", "error", err, "user_id", userID)
+		http.Error(w, "failed to save banned term", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/settings?saved=1", http.StatusSeeOther)
+}
+
+func (s *Server) handleRemoveBannedTerm(w http.ResponseWriter, r *http.Request) {
+	if s.filterStore == nil {
+		http.Error(w, "settings not configured", http.StatusServiceUnavailable)
+		return
+	}
+	termID, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+	if err != nil {
+		http.Error(w, "invalid term id", http.StatusBadRequest)
+		return
+	}
+	user := UserFromContext(r.Context())
+	var userID int64
+	if user != nil {
+		userID = user.ID
+	}
+
+	if err := s.filterStore.DeleteUserBannedTerm(r.Context(), userID, termID); err != nil {
+		slog.Error("failed to delete banned term", "error", err, "user_id", userID, "term_id", termID)
+		http.Error(w, "failed to remove banned term", http.StatusInternalServerError)
 		return
 	}
 	http.Redirect(w, r, "/settings?saved=1", http.StatusSeeOther)
@@ -1200,6 +1626,90 @@ func (s *Server) handleDownloadCoverDocx(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 	w.Header().Set("Content-Disposition", "attachment; filename=cover_letter.docx")
 	_, _ = w.Write(docxBytes)
+}
+
+// statsData is the template data for the /stats page.
+type statsData struct {
+	Stats       store.UserJobStats
+	WeeklyTrend []store.WeeklyJobCount
+	MaxWeekly   int
+	CSRFToken   string
+	User        *models.User
+}
+
+// handleStats renders the /stats page for an authenticated user.
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	user := UserFromContext(r.Context())
+	if user == nil {
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
+	}
+
+	ctx := r.Context()
+
+	stats, err := s.statsStore.GetUserJobStats(ctx, user.ID)
+	if err != nil {
+		slog.Error("handleStats: get user job stats", "error", err, "user_id", user.ID)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	rawWeekly, err := s.statsStore.GetJobsPerWeek(ctx, user.ID, 12)
+	if err != nil {
+		slog.Error("handleStats: get jobs per week", "error", err, "user_id", user.ID)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	// Build a map from week-start (truncated to day) → count so we can backfill
+	// missing weeks.
+	weekMap := make(map[time.Time]int, len(rawWeekly))
+	for _, wc := range rawWeekly {
+		key := wc.WeekStart.Truncate(24 * time.Hour)
+		weekMap[key] = wc.Count
+	}
+
+	// Determine the Monday of the current week, then walk back 11 weeks so we
+	// always emit exactly 12 entries.
+	now := time.Now().UTC()
+	weekday := int(now.Weekday())
+	if weekday == 0 {
+		weekday = 7 // Sunday → 7 so Monday is always day 1
+	}
+	currentMonday := now.AddDate(0, 0, -(weekday - 1))
+	currentMonday = time.Date(currentMonday.Year(), currentMonday.Month(), currentMonday.Day(), 0, 0, 0, 0, time.UTC)
+	startMonday := currentMonday.AddDate(0, 0, -11*7)
+
+	weekly := make([]store.WeeklyJobCount, 0, 12)
+	maxWeekly := 0
+	for i := 0; i < 12; i++ {
+		ws := startMonday.AddDate(0, 0, i*7)
+		count := weekMap[ws]
+		weekly = append(weekly, store.WeeklyJobCount{WeekStart: ws, Count: count})
+		if count > maxWeekly {
+			maxWeekly = count
+		}
+	}
+	if maxWeekly == 0 {
+		maxWeekly = 1
+	}
+
+	csrfToken := ""
+	if s.sessionStore != nil {
+		csrfToken = csrf.Token(r)
+	}
+
+	data := statsData{
+		Stats:       stats,
+		WeeklyTrend: weekly,
+		MaxWeekly:   maxWeekly,
+		CSRFToken:   csrfToken,
+		User:        user,
+	}
+
+	if err := s.statsTmpl.ExecuteTemplate(w, "layout.html", data); err != nil {
+		slog.Error("handleStats: render template", "error", err)
+	}
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
