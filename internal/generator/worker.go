@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -29,13 +28,12 @@ type Worker struct {
 	generator    Generator
 	converter    pdf.Converter
 	outputDir    string
-	resumePath   string
 	pollInterval time.Duration
 	logger       *slog.Logger
 }
 
 // NewWorker creates a Worker. pollInterval=0 defaults to 30s.
-func NewWorker(store WorkerStore, gen Generator, conv pdf.Converter, outputDir, resumePath string, pollInterval time.Duration, logger *slog.Logger) *Worker {
+func NewWorker(store WorkerStore, gen Generator, conv pdf.Converter, outputDir string, pollInterval time.Duration, logger *slog.Logger) *Worker {
 	if pollInterval <= 0 {
 		pollInterval = 30 * time.Second
 	}
@@ -47,7 +45,6 @@ func NewWorker(store WorkerStore, gen Generator, conv pdf.Converter, outputDir, 
 		generator:    gen,
 		converter:    conv,
 		outputDir:    outputDir,
-		resumePath:   resumePath,
 		pollInterval: pollInterval,
 		logger:       logger,
 	}
@@ -94,9 +91,6 @@ func (w *Worker) processJob(ctx context.Context, job models.Job) {
 		return
 	}
 
-	// Load resume: prefer per-user resume_markdown from the DB; fall back to
-	// the shared file path for single-user / legacy setups.
-	baseResume := ""
 	user, err := w.store.GetUser(ctx, job.UserID)
 	if err != nil {
 		log.Error("failed to load user for job", "error", err, "user_id", job.UserID)
@@ -104,24 +98,12 @@ func (w *Worker) processJob(ctx context.Context, job models.Job) {
 		return
 	}
 
-	if user.ResumeMarkdown != "" {
-		baseResume = user.ResumeMarkdown
-	} else if w.resumePath != "" {
-		log.Warn("user has no resume stored, falling back to file", "user_id", job.UserID, "path", w.resumePath)
-		data, err := os.ReadFile(w.resumePath)
-		if err != nil {
-			log.Error("failed to read base resume file", "error", err, "path", w.resumePath)
-		} else {
-			baseResume = string(data)
-		}
-	}
-
-	if baseResume == "" {
-		msg := fmt.Sprintf("user %d has no resume: upload a resume before generating documents", job.UserID)
-		log.Error("aborting generation: empty resume", "user_id", job.UserID)
-		w.failJob(ctx, job.ID, msg)
+	if user.ResumeMarkdown == "" {
+		log.Error("aborting generation: user has no resume stored", "user_id", job.UserID)
+		w.failJob(ctx, job.ID, fmt.Sprintf("user %d has no resume: upload a resume before generating documents", job.UserID))
 		return
 	}
+	baseResume := user.ResumeMarkdown
 
 	resumeMD, resumeHTML, coverMD, coverHTML, err := w.generator.Generate(ctx, job, baseResume)
 	if err != nil {

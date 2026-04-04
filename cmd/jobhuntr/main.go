@@ -95,7 +95,7 @@ func main() {
 	}
 
 	claudeGen := generator.NewAnthropicGenerator(cfg.Claude.APIKey, cfg.Claude.Model)
-	worker := generator.NewWorker(db, claudeGen, pdfConverter, cfg.Output.Dir, cfg.Resume.Path, 30*time.Second, logger)
+	worker := generator.NewWorker(db, claudeGen, pdfConverter, cfg.Output.Dir, 30*time.Second, logger)
 
 	// Construct and inject the mailer. Falls back to NoopMailer if SMTP is not configured.
 	var m web.EmailSender

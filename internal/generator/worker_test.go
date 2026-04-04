@@ -170,7 +170,7 @@ func TestWorker_processApproved(t *testing.T) {
 		gen := &mockGenerator{resumeMD: "# Resume", resumeHTML: "<h1>Resume</h1>", coverMD: "# Cover", coverHTML: "<h1>Cover</h1>"}
 		conv := &mockConverter{}
 
-		w := NewWorker(ms, gen, conv, t.TempDir(), "", 0, nil)
+		w := NewWorker(ms, gen, conv, t.TempDir(), 0, nil)
 		if err := w.processApproved(ctx); err != nil {
 			t.Fatalf("processApproved() error = %v", err)
 		}
@@ -215,7 +215,7 @@ func TestWorker_processApproved(t *testing.T) {
 		ms := newMockWorkerStore(job2).withUser(userWithResume(10, "# My Resume"))
 		gen := &mockGenerator{resumeMD: "# Resume", resumeHTML: "<h1>Resume</h1>", coverMD: "# Cover", coverHTML: "<h1>Cover</h1>"}
 
-		w := NewWorker(ms, gen, nil, t.TempDir(), "", 0, nil)
+		w := NewWorker(ms, gen, nil, t.TempDir(), 0, nil)
 		w.processApproved(ctx)
 
 		lastStatus := ms.updates[len(ms.updates)-1].status
@@ -240,7 +240,7 @@ func TestWorker_processApproved(t *testing.T) {
 		gen := &mockGenerator{resumeMD: "# Resume", resumeHTML: "<h1>Resume</h1>", coverMD: "# Cover", coverHTML: "<h1>Cover</h1>"}
 		conv := &mockConverter{err: errors.New("chromium unavailable")}
 
-		w := NewWorker(ms, gen, conv, t.TempDir(), "", 0, nil)
+		w := NewWorker(ms, gen, conv, t.TempDir(), 0, nil)
 		w.processApproved(ctx)
 
 		lastStatus := ms.updates[len(ms.updates)-1].status
@@ -265,7 +265,7 @@ func TestWorker_processApproved(t *testing.T) {
 		gen := &mockGenerator{err: errors.New("api down")}
 		conv := &mockConverter{}
 
-		w := NewWorker(ms, gen, conv, t.TempDir(), "", 0, nil)
+		w := NewWorker(ms, gen, conv, t.TempDir(), 0, nil)
 		w.processApproved(ctx)
 
 		lastStatus := ms.updates[len(ms.updates)-1].status
@@ -279,7 +279,7 @@ func TestWorker_processApproved(t *testing.T) {
 		gen := &mockGenerator{}
 		conv := &mockConverter{}
 
-		w := NewWorker(ms, gen, conv, t.TempDir(), "", 0, nil)
+		w := NewWorker(ms, gen, conv, t.TempDir(), 0, nil)
 		if err := w.processApproved(ctx); err != nil {
 			t.Fatalf("processApproved() error = %v", err)
 		}
@@ -300,7 +300,7 @@ func TestWorker_processApproved(t *testing.T) {
 			},
 		}
 
-		w := NewWorker(ms, capGen, nil, t.TempDir(), "", 0, nil)
+		w := NewWorker(ms, capGen, nil, t.TempDir(), 0, nil)
 		w.processApproved(ctx)
 
 		if capturedResume != "# DB Resume" {
@@ -318,7 +318,7 @@ func TestWorker_processApproved(t *testing.T) {
 		gen := &mockGenerator{resumeMD: "# R", resumeHTML: "<h1>R</h1>"}
 		conv := &mockConverter{}
 
-		w := NewWorker(ms, gen, conv, t.TempDir(), "", 0, nil)
+		w := NewWorker(ms, gen, conv, t.TempDir(), 0, nil)
 		w.processApproved(ctx)
 
 		lastStatus := ms.updates[len(ms.updates)-1].status
@@ -338,7 +338,7 @@ func TestWorker_processApproved(t *testing.T) {
 		gen := &mockGenerator{}
 		conv := &mockConverter{}
 
-		w := NewWorker(ms, gen, conv, t.TempDir(), "", 0, nil)
+		w := NewWorker(ms, gen, conv, t.TempDir(), 0, nil)
 		w.processApproved(ctx)
 
 		lastStatus := ms.updates[len(ms.updates)-1].status
@@ -361,7 +361,7 @@ func (c *captureGenerator) Generate(ctx context.Context, job models.Job, baseRes
 func TestWorker_Start(t *testing.T) {
 	t.Run("stops cleanly on context cancellation", func(t *testing.T) {
 		ms := newMockWorkerStore()
-		w := NewWorker(ms, &mockGenerator{}, &mockConverter{}, t.TempDir(), "", 50*time.Millisecond, nil)
+		w := NewWorker(ms, &mockGenerator{}, &mockConverter{}, t.TempDir(), 50*time.Millisecond, nil)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 		defer cancel()
