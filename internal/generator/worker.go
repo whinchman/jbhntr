@@ -15,6 +15,7 @@ import (
 
 // WorkerStore is the subset of store.Store the Worker needs.
 type WorkerStore interface {
+	GetUser(ctx context.Context, id int64) (*models.User, error)
 	GetJob(ctx context.Context, userID int64, id int64) (*models.Job, error)
 	ListJobs(ctx context.Context, userID int64, f store.ListJobsFilter) ([]models.Job, error)
 	UpdateJobStatus(ctx context.Context, userID int64, id int64, status models.JobStatus) error
@@ -93,14 +94,33 @@ func (w *Worker) processJob(ctx context.Context, job models.Job) {
 		return
 	}
 
+	// Load resume: prefer per-user resume_markdown from the DB; fall back to
+	// the shared file path for single-user / legacy setups.
 	baseResume := ""
-	if w.resumePath != "" {
+	user, err := w.store.GetUser(ctx, job.UserID)
+	if err != nil {
+		log.Error("failed to load user for job", "error", err, "user_id", job.UserID)
+		w.failJob(ctx, job.ID, fmt.Sprintf("failed to load user %d: %s", job.UserID, err.Error()))
+		return
+	}
+
+	if user.ResumeMarkdown != "" {
+		baseResume = user.ResumeMarkdown
+	} else if w.resumePath != "" {
+		log.Warn("user has no resume stored, falling back to file", "user_id", job.UserID, "path", w.resumePath)
 		data, err := os.ReadFile(w.resumePath)
 		if err != nil {
-			log.Error("failed to read base resume", "error", err, "path", w.resumePath)
+			log.Error("failed to read base resume file", "error", err, "path", w.resumePath)
 		} else {
 			baseResume = string(data)
 		}
+	}
+
+	if baseResume == "" {
+		msg := fmt.Sprintf("user %d has no resume: upload a resume before generating documents", job.UserID)
+		log.Error("aborting generation: empty resume", "user_id", job.UserID)
+		w.failJob(ctx, job.ID, msg)
+		return
 	}
 
 	resumeMD, resumeHTML, coverMD, coverHTML, err := w.generator.Generate(ctx, job, baseResume)

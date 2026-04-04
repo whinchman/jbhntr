@@ -14,9 +14,9 @@ import (
 // ─── mock Generator ───────────────────────────────────────────────────────────
 
 type mockGenerator struct {
-	resumeMD  string
+	resumeMD   string
 	resumeHTML string
-	coverMD   string
+	coverMD    string
 	coverHTML  string
 	err        error
 }
@@ -45,6 +45,7 @@ func (m *mockConverter) PDFFromHTML(_ context.Context, _ string, outputPath stri
 type mockWorkerStore struct {
 	mu        sync.Mutex
 	jobs      map[int64]*models.Job
+	users     map[int64]*models.User
 	updates   []statusUpdate
 	generated []generatedUpdate
 }
@@ -65,11 +66,34 @@ type generatedUpdate struct {
 }
 
 func newMockWorkerStore(jobs ...*models.Job) *mockWorkerStore {
-	m := &mockWorkerStore{jobs: make(map[int64]*models.Job)}
+	m := &mockWorkerStore{
+		jobs:  make(map[int64]*models.Job),
+		users: make(map[int64]*models.User),
+	}
 	for _, j := range jobs {
 		m.jobs[j.ID] = j
 	}
 	return m
+}
+
+// withUser registers a user in the mock store and returns the store for
+// convenient chaining in test setup.
+func (m *mockWorkerStore) withUser(u *models.User) *mockWorkerStore {
+	m.mu.Lock()
+	m.users[u.ID] = u
+	m.mu.Unlock()
+	return m
+}
+
+func (m *mockWorkerStore) GetUser(_ context.Context, id int64) (*models.User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[id]
+	if !ok {
+		return nil, errors.New("user not found")
+	}
+	cp := *u
+	return &cp, nil
 }
 
 func (m *mockWorkerStore) GetJob(_ context.Context, _ int64, id int64) (*models.Job, error) {
@@ -124,18 +148,25 @@ func (m *mockWorkerStore) UpdateJobError(_ context.Context, _ int64, id int64, e
 	return nil
 }
 
+// ─── helpers ──────────────────────────────────────────────────────────────────
+
+// userWithResume returns a minimal User with the given resume markdown.
+func userWithResume(id int64, resume string) *models.User {
+	return &models.User{ID: id, Email: "test@example.com", ResumeMarkdown: resume}
+}
+
 // ─── tests ────────────────────────────────────────────────────────────────────
 
 func TestWorker_processApproved(t *testing.T) {
 	ctx := context.Background()
 
 	approvedJob := &models.Job{
-		ID: 1, ExternalID: "abc", Source: "serpapi",
+		ID: 1, UserID: 10, ExternalID: "abc", Source: "serpapi",
 		Title: "Go Eng", Company: "Acme", Status: models.StatusApproved,
 	}
 
 	t.Run("happy path: generates and completes job", func(t *testing.T) {
-		ms := newMockWorkerStore(approvedJob)
+		ms := newMockWorkerStore(approvedJob).withUser(userWithResume(10, "# My Resume"))
 		gen := &mockGenerator{resumeMD: "# Resume", resumeHTML: "<h1>Resume</h1>", coverMD: "# Cover", coverHTML: "<h1>Cover</h1>"}
 		conv := &mockConverter{}
 
@@ -180,8 +211,8 @@ func TestWorker_processApproved(t *testing.T) {
 	})
 
 	t.Run("nil converter: skips PDF, still completes job", func(t *testing.T) {
-		job2 := &models.Job{ID: 2, ExternalID: "def", Source: "serpapi", Title: "T", Company: "C", Status: models.StatusApproved}
-		ms := newMockWorkerStore(job2)
+		job2 := &models.Job{ID: 2, UserID: 10, ExternalID: "def", Source: "serpapi", Title: "T", Company: "C", Status: models.StatusApproved}
+		ms := newMockWorkerStore(job2).withUser(userWithResume(10, "# My Resume"))
 		gen := &mockGenerator{resumeMD: "# Resume", resumeHTML: "<h1>Resume</h1>", coverMD: "# Cover", coverHTML: "<h1>Cover</h1>"}
 
 		w := NewWorker(ms, gen, nil, t.TempDir(), "", 0, nil)
@@ -204,8 +235,8 @@ func TestWorker_processApproved(t *testing.T) {
 	})
 
 	t.Run("converter error is non-fatal: job still completes with empty pdf paths", func(t *testing.T) {
-		job3 := &models.Job{ID: 3, ExternalID: "ghi", Source: "serpapi", Title: "T", Company: "C", Status: models.StatusApproved}
-		ms := newMockWorkerStore(job3)
+		job3 := &models.Job{ID: 3, UserID: 10, ExternalID: "ghi", Source: "serpapi", Title: "T", Company: "C", Status: models.StatusApproved}
+		ms := newMockWorkerStore(job3).withUser(userWithResume(10, "# My Resume"))
 		gen := &mockGenerator{resumeMD: "# Resume", resumeHTML: "<h1>Resume</h1>", coverMD: "# Cover", coverHTML: "<h1>Cover</h1>"}
 		conv := &mockConverter{err: errors.New("chromium unavailable")}
 
@@ -229,8 +260,8 @@ func TestWorker_processApproved(t *testing.T) {
 	})
 
 	t.Run("generator error sets status to failed", func(t *testing.T) {
-		job4 := &models.Job{ID: 4, ExternalID: "xyz", Source: "serpapi", Title: "T", Company: "C", Status: models.StatusApproved}
-		ms := newMockWorkerStore(job4)
+		job4 := &models.Job{ID: 4, UserID: 10, ExternalID: "xyz", Source: "serpapi", Title: "T", Company: "C", Status: models.StatusApproved}
+		ms := newMockWorkerStore(job4).withUser(userWithResume(10, "# My Resume"))
 		gen := &mockGenerator{err: errors.New("api down")}
 		conv := &mockConverter{}
 
@@ -256,6 +287,75 @@ func TestWorker_processApproved(t *testing.T) {
 			t.Errorf("expected 0 status updates, got %d", len(ms.updates))
 		}
 	})
+
+	t.Run("per-user DB resume is used when available", func(t *testing.T) {
+		job5 := &models.Job{ID: 5, UserID: 20, ExternalID: "per-user", Source: "serpapi", Title: "T", Company: "C", Status: models.StatusApproved}
+		ms := newMockWorkerStore(job5).withUser(userWithResume(20, "# DB Resume"))
+
+		var capturedResume string
+		capGen := &captureGenerator{
+			onGenerate: func(_ context.Context, _ models.Job, resume string) (string, string, string, string, error) {
+				capturedResume = resume
+				return "# R", "<h1>R</h1>", "# C", "<h1>C</h1>", nil
+			},
+		}
+
+		w := NewWorker(ms, capGen, nil, t.TempDir(), "", 0, nil)
+		w.processApproved(ctx)
+
+		if capturedResume != "# DB Resume" {
+			t.Errorf("Generate received resume = %q, want %q", capturedResume, "# DB Resume")
+		}
+		lastStatus := ms.updates[len(ms.updates)-1].status
+		if lastStatus != models.StatusComplete {
+			t.Errorf("last status = %q, want complete", lastStatus)
+		}
+	})
+
+	t.Run("empty DB resume and no file path fails the job", func(t *testing.T) {
+		job6 := &models.Job{ID: 6, UserID: 30, ExternalID: "no-resume", Source: "serpapi", Title: "T", Company: "C", Status: models.StatusApproved}
+		ms := newMockWorkerStore(job6).withUser(userWithResume(30, ""))
+		gen := &mockGenerator{resumeMD: "# R", resumeHTML: "<h1>R</h1>"}
+		conv := &mockConverter{}
+
+		w := NewWorker(ms, gen, conv, t.TempDir(), "", 0, nil)
+		w.processApproved(ctx)
+
+		lastStatus := ms.updates[len(ms.updates)-1].status
+		if lastStatus != models.StatusFailed {
+			t.Errorf("last status = %q, want failed (no resume)", lastStatus)
+		}
+		// Generate should not have been called.
+		if len(ms.generated) != 0 {
+			t.Errorf("generated updates = %d, want 0 (generation should be skipped)", len(ms.generated))
+		}
+	})
+
+	t.Run("user not found in store fails the job", func(t *testing.T) {
+		job7 := &models.Job{ID: 7, UserID: 99, ExternalID: "no-user", Source: "serpapi", Title: "T", Company: "C", Status: models.StatusApproved}
+		// No user with ID 99 registered in the store.
+		ms := newMockWorkerStore(job7)
+		gen := &mockGenerator{}
+		conv := &mockConverter{}
+
+		w := NewWorker(ms, gen, conv, t.TempDir(), "", 0, nil)
+		w.processApproved(ctx)
+
+		lastStatus := ms.updates[len(ms.updates)-1].status
+		if lastStatus != models.StatusFailed {
+			t.Errorf("last status = %q, want failed (user not found)", lastStatus)
+		}
+	})
+}
+
+// captureGenerator is a test helper that calls an arbitrary onGenerate function
+// so tests can inspect the arguments passed to Generate.
+type captureGenerator struct {
+	onGenerate func(ctx context.Context, job models.Job, baseResume string) (string, string, string, string, error)
+}
+
+func (c *captureGenerator) Generate(ctx context.Context, job models.Job, baseResume string) (string, string, string, string, error) {
+	return c.onGenerate(ctx, job, baseResume)
 }
 
 func TestWorker_Start(t *testing.T) {
