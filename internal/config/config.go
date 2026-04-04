@@ -25,9 +25,6 @@ type Config struct {
 	SearchFilters []SearchFilter `yaml:"search_filters"`
 	Ntfy          NtfyConfig     `yaml:"ntfy"`
 	Claude        ClaudeConfig   `yaml:"claude"`
-	// Resume is the fallback resume file for the generator worker. Per-user
-	// resumes are stored in the database (users.resume_markdown).
-	Resume ResumeConfig `yaml:"resume"`
 	Output OutputConfig `yaml:"output"`
 	// SMTP holds outbound email settings for the mailer.
 	// Example config:
@@ -120,11 +117,6 @@ type NtfyConfig struct {
 type ClaudeConfig struct {
 	APIKey string `yaml:"api_key"`
 	Model  string `yaml:"model"`
-}
-
-// ResumeConfig points to the base resume file.
-type ResumeConfig struct {
-	Path string `yaml:"path"`
 }
 
 // OutputConfig specifies where generated files are written.

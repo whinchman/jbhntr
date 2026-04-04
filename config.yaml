@@ -6,8 +6,6 @@ ntfy:
     topic: ${NTFY_TOPIC}
 output:
     dir: ./output
-resume:
-    path: ./resume.md
 scraper:
     interval: 1h
     serpapi_key: ${SERPAPI_KEY}

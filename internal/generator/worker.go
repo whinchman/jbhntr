@@ -91,6 +91,12 @@ func (w *Worker) processJob(ctx context.Context, job models.Job) {
 		return
 	}
 
+	if job.UserID == 0 {
+		log.Error("aborting generation: job has no owner", "job_id", job.ID)
+		w.failJob(ctx, job.ID, "job has no owner (user_id=0): re-scrape to assign to a user")
+		return
+	}
+
 	user, err := w.store.GetUser(ctx, job.UserID)
 	if err != nil {
 		log.Error("failed to load user for job", "error", err, "user_id", job.UserID)

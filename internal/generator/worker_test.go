@@ -312,7 +312,7 @@ func TestWorker_processApproved(t *testing.T) {
 		}
 	})
 
-	t.Run("empty DB resume and no file path fails the job", func(t *testing.T) {
+	t.Run("empty DB resume fails the job", func(t *testing.T) {
 		job6 := &models.Job{ID: 6, UserID: 30, ExternalID: "no-resume", Source: "serpapi", Title: "T", Company: "C", Status: models.StatusApproved}
 		ms := newMockWorkerStore(job6).withUser(userWithResume(30, ""))
 		gen := &mockGenerator{resumeMD: "# R", resumeHTML: "<h1>R</h1>"}

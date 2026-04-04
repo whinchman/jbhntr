@@ -25,8 +25,6 @@ ntfy:
 claude:
   api_key: "${TEST_CLAUDE_KEY}"
   model: "claude-sonnet-4-20250514"
-resume:
-  path: "./resume.md"
 output:
   dir: "./output"
 `
@@ -82,9 +80,6 @@ func TestLoad(t *testing.T) {
 		}
 		if cfg.Claude.Model != "claude-sonnet-4-20250514" {
 			t.Errorf("Claude.Model = %q", cfg.Claude.Model)
-		}
-		if cfg.Resume.Path != "./resume.md" {
-			t.Errorf("Resume.Path = %q", cfg.Resume.Path)
 		}
 		if cfg.Output.Dir != "./output" {
 			t.Errorf("Output.Dir = %q", cfg.Output.Dir)

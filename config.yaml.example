@@ -35,9 +35,6 @@ claude:
   api_key: "${ANTHROPIC_API_KEY}"
   model: "claude-sonnet-4-20250514"
 
-resume:
-  path: "./resume.md"  # Fallback resume; per-user resumes are stored in the database
-
 output:
   dir: "./output"
 
