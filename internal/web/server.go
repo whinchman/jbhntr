@@ -501,6 +501,11 @@ type dashboardData struct {
 	NextScrapeAt time.Time
 }
 
+type jobRowsData struct {
+	Jobs      []models.Job
+	CSRFToken string
+}
+
 func parseSortParams(q url.Values) (string, string) {
 	sort := q.Get("sort")
 	order := q.Get("order")
@@ -593,7 +598,7 @@ func (s *Server) handleJobTablePartial(w http.ResponseWriter, r *http.Request) {
 		jobs = []models.Job{}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.templates.ExecuteTemplate(w, "job_rows", jobs); err != nil {
+	if err := s.templates.ExecuteTemplate(w, "job_rows", jobRowsData{Jobs: jobs, CSRFToken: csrf.Token(r)}); err != nil {
 		slog.Error("template render error", "error", err)
 	}
 }
@@ -1007,11 +1012,21 @@ func (s *Server) handleRejectJob(w http.ResponseWriter, r *http.Request) {
 func (s *Server) respondJobAction(w http.ResponseWriter, r *http.Request, job *models.Job) {
 	if r.Header.Get("HX-Request") == "true" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if err := s.templates.ExecuteTemplate(w, "job_rows", []models.Job{*job}); err != nil {
+		if err := s.templates.ExecuteTemplate(w, "job_rows", jobRowsData{Jobs: []models.Job{*job}, CSRFToken: csrf.Token(r)}); err != nil {
 			slog.Error("template render error", "error", err)
 		}
 		return
 	}
+
+	if strings.Contains(r.Header.Get("Accept"), "text/html") {
+		back := r.Referer()
+		if back == "" {
+			back = "/"
+		}
+		http.Redirect(w, r, back, http.StatusSeeOther)
+		return
+	}
+
 	writeJSON(w, http.StatusOK, job)
 }
 

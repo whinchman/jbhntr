@@ -1,8 +1,8 @@
 {{define "job_rows"}}
-{{if not .}}
+{{if not .Jobs}}
 <tr><td colspan="7" class="job-table-empty">No jobs found.</td></tr>
 {{else}}
-{{range .}}
+{{range .Jobs}}
 <tr>
   <td><a href="/jobs/{{.ID}}">{{.Title}}</a></td>
   <td>{{.Company}}</td>
@@ -12,18 +12,24 @@
   <td>{{.DiscoveredAt.Format "Jan 2, 2006"}}</td>
   <td>
     {{if or (eq .Status "discovered") (eq .Status "notified")}}
-    <button hx-post="/api/jobs/{{.ID}}/approve"
+    <div class="job-action-group">
+      <form method="post"
+            action="/api/jobs/{{.ID}}/approve"
+            hx-post="/api/jobs/{{.ID}}/approve"
             hx-target="closest tr"
-            hx-swap="outerHTML"
-            class="outline contrast btn-sm">
-      Approve
-    </button>
-    <button hx-post="/api/jobs/{{.ID}}/reject"
+            hx-swap="outerHTML">
+        <input type="hidden" name="gorilla.csrf.Token" value="{{$.CSRFToken}}">
+        <button type="submit" class="outline contrast btn-sm">Approve</button>
+      </form>
+      <form method="post"
+            action="/api/jobs/{{.ID}}/reject"
+            hx-post="/api/jobs/{{.ID}}/reject"
             hx-target="closest tr"
-            hx-swap="outerHTML"
-            class="outline btn-sm">
-      Reject
-    </button>
+            hx-swap="outerHTML">
+        <input type="hidden" name="gorilla.csrf.Token" value="{{$.CSRFToken}}">
+        <button type="submit" class="outline btn-sm">Reject</button>
+      </form>
+    </div>
     {{else if eq .Status "complete"}}
     <a href="/jobs/{{.ID}}" role="button" class="outline btn-sm">View</a>
     {{end}}

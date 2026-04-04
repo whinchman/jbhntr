@@ -19,13 +19,22 @@
 <div id="status-section">
   <span class="status-badge status-{{.Job.Status}}">{{.Job.Status}}</span>
   {{if or (eq .Job.Status "discovered") (eq .Job.Status "notified")}}
-  &nbsp;
-  <button hx-post="/api/jobs/{{.Job.ID}}/approve"
-          hx-on::after-request="location.reload()"
-          class="outline contrast btn-sm">Approve</button>
-  <button hx-post="/api/jobs/{{.Job.ID}}/reject"
-          hx-on::after-request="location.reload()"
-          class="outline btn-sm">Reject</button>
+  <div class="job-action-group" style="display:inline-flex; margin-left:0.5rem;">
+    <form method="post"
+          action="/api/jobs/{{.Job.ID}}/approve"
+          hx-post="/api/jobs/{{.Job.ID}}/approve"
+          hx-on::after-request="location.reload()">
+      <input type="hidden" name="gorilla.csrf.Token" value="{{.CSRFToken}}">
+      <button type="submit" class="outline contrast btn-sm">Approve</button>
+    </form>
+    <form method="post"
+          action="/api/jobs/{{.Job.ID}}/reject"
+          hx-post="/api/jobs/{{.Job.ID}}/reject"
+          hx-on::after-request="location.reload()">
+      <input type="hidden" name="gorilla.csrf.Token" value="{{.CSRFToken}}">
+      <button type="submit" class="outline btn-sm">Reject</button>
+    </form>
+  </div>
   {{end}}
 </div>
 
