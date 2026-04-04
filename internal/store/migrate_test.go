@@ -51,6 +51,7 @@ func TestMigrate(t *testing.T) {
 			"009_add_email_auth.sql",
 			"010_add_banned_at_to_users.sql",
 			"011_add_application_status.sql",
+			"012_add_user_banned_terms.sql",
 		}
 		if len(names) != len(expected) {
 			t.Fatalf("migrations applied = %d, want %d: %v", len(names), len(expected), names)
@@ -135,6 +136,32 @@ func TestMigrate(t *testing.T) {
 		`)
 		if err != nil {
 			t.Fatalf("INSERT with NULL application_status columns error = %v", err)
+		}
+	})
+
+	t.Run("creates user_banned_terms table", func(t *testing.T) {
+		s := openTestStore(t)
+		// Insert a user and a banned term to verify the table and FK exist.
+		s.db.Exec("INSERT INTO users (provider, provider_id, email) VALUES ('test', 'banned-mig', 'banned@mig.test') ON CONFLICT DO NOTHING")
+		var userID int64
+		s.db.QueryRow("SELECT id FROM users WHERE provider='test' AND provider_id='banned-mig'").Scan(&userID)
+		_, err := s.db.Exec(
+			"INSERT INTO user_banned_terms (user_id, term) VALUES ($1, 'spam') ON CONFLICT DO NOTHING", userID,
+		)
+		if err != nil {
+			t.Fatalf("INSERT into user_banned_terms error = %v", err)
+		}
+	})
+
+	t.Run("user_banned_terms unique constraint prevents duplicate terms per user", func(t *testing.T) {
+		s := openTestStore(t)
+		s.db.Exec("INSERT INTO users (provider, provider_id, email) VALUES ('test', 'banned-mig2', 'banned2@mig.test') ON CONFLICT DO NOTHING")
+		var userID int64
+		s.db.QueryRow("SELECT id FROM users WHERE provider='test' AND provider_id='banned-mig2'").Scan(&userID)
+		s.db.Exec("INSERT INTO user_banned_terms (user_id, term) VALUES ($1, 'dup-term') ON CONFLICT DO NOTHING", userID)
+		_, err := s.db.Exec("INSERT INTO user_banned_terms (user_id, term) VALUES ($1, 'dup-term')", userID)
+		if err == nil {
+			t.Fatal("duplicate banned term insert should have failed, got nil")
 		}
 	})
 }
