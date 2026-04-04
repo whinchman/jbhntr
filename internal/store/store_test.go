@@ -222,6 +222,7 @@ func TestUpdateJobStatus(t *testing.T) {
 		ok   bool
 	}{
 		{models.StatusDiscovered, models.StatusNotified, true},
+		{models.StatusDiscovered, models.StatusApproved, true},
 		{models.StatusDiscovered, models.StatusRejected, true},
 		{models.StatusNotified, models.StatusApproved, true},
 		{models.StatusNotified, models.StatusRejected, true},

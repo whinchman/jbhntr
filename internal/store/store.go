@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/whinchman/jobhuntr/internal/models"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/whinchman/jobhuntr/internal/models"
 )
 
 // Store wraps a PostgreSQL database connection.
@@ -110,7 +110,7 @@ func (s *Store) GetAdminStats(ctx context.Context) (AdminStats, error) {
 
 // validTransitions maps each status to the set of statuses it may transition to.
 var validTransitions = map[models.JobStatus][]models.JobStatus{
-	models.StatusDiscovered: {models.StatusNotified, models.StatusRejected},
+	models.StatusDiscovered: {models.StatusNotified, models.StatusApproved, models.StatusRejected},
 	models.StatusNotified:   {models.StatusApproved, models.StatusRejected},
 	models.StatusApproved:   {models.StatusGenerating},
 	models.StatusGenerating: {models.StatusComplete, models.StatusFailed},

@@ -968,6 +968,10 @@ func (s *Server) handleApproveJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.UpdateJobStatus(r.Context(), userID, id, models.StatusApproved); err != nil {
+		if strings.Contains(err.Error(), "invalid transition") {
+			writeError(w, http.StatusConflict, "job cannot be approved from status "+string(job.Status))
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to update job status")
 		return
 	}
